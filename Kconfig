@@ -1,0 +1,27 @@
+menu "MyWiFi 组件配置"
+    config TRY_TO_CONNECT
+        int "WiFi尝试连接次数"
+        default 3
+        range 1 10
+        help
+            "WiFi 连接失败时尝试再次连接该WiFi次数"
+
+    config SCAN_INTERVAL
+        int "WiFi扫描时间间隔（秒）"
+        default 30
+        range 15 120
+        help
+            "WiFi 自动搜索时扫描时间间隔"
+
+    config ENABLE_HTTPS
+        bool "是否启用HTTPS服务器"
+        default n
+        help 
+            "部分操作系统的网络管理器使用HTTPS进行主页认证"
+
+    config PRINT_DEBUG_INFO
+        bool "是否打印高度信息"
+        default n
+        help
+            "打印调试信息以助于进行调试"
+endmenu
