@@ -25,8 +25,8 @@ idf_component_register(
     EMBED_TXTFILES
         "assets/index.html.gz"
         "assets/done.html.gz"
-        "assets/cert.pem"
-        "assets/key.pem"
+        "assets/CA/cert.pem"
+        "assets/CA/key.pem"
     REQUIRES
         "esp_event"
         "esp_wifi"
