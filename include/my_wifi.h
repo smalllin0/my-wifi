@@ -95,7 +95,7 @@ private:
     EventGroupHandle_t  event_group_{nullptr};
     esp_netif_t*        station_if_{nullptr};
     esp_netif_t*        ap_if_{nullptr};
-    esp_timer_handle_t  timer_handle_{nullptr};
+    esp_timer_handle_t  timer_scan_{nullptr};
     AsyncWebServer*     server_{nullptr};
 
 
