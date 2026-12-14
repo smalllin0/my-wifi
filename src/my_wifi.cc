@@ -1,21 +1,16 @@
-/**
- * @file    my_wifi.cc
- * @brief   WiFi 管理组件实现：STA 自动连接、扫描、AP 配置模式与内嵌 Web 配置页。
- *
- * 主要职责：
- *   - STA 模式：按 NVS 中保存的 SSID/密码自动扫描并连接，失败时按策略重连；
- *   - AP 配置模式：启动 SoftAP + Web 服务器，供用户填写 WiFi 凭据；
- *   - 与 MyStorage / MyNVS 协作持久化连接信息和高级配置。
- */
-
 #include "my_wifi.h"
+#include "aw/HttpServer.h"   
 #include "esp_event.h"
 #include "esp_wifi_default.h"
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include <algorithm>
 #include "esp_mac.h"
 #include "lwip/ip4_addr.h"
-#include "cJSON.h"
+
+#if CONFIG_MY_WIFI_LOCAL_DNS
+#include "my_dns.h"
+#endif
 
 #define TAG "MyWifi"
 
@@ -24,51 +19,24 @@
 #define WIFI_FAIL_BIT           BIT1    ///< 配置模式下连接失败
 #define SSID_VECTOR_FREE_BIT    BIT2    ///< scan_result_ 向量空闲，可写入/读取
 
-/* ---- 内嵌前端资源（CMake EMBED_TXTFILES 生成） ---- */
-extern const char index_html_start[] asm("_binary_index_html_gz_start");
-extern const char index_html_end[]   asm("_binary_index_html_gz_end");
-extern const char done_html_start[]  asm("_binary_done_html_gz_start");
-extern const char done_html_end[]    asm("_binary_done_html_gz_end");
-
-/// @brief 计算内嵌 .gz 二进制的真实字节数
-/// @param start 资源起始地址
-/// @param end   资源结束地址（EMBED_TXTFILES 末尾会多一个 '\0'）
-/// @return 去掉末尾 '\0' 后的真实长度
-/// @note 绝不能用 strlen()：gzip 头部第 11 字节起为文件名，其后紧跟 0x00，
-///       strlen 会在那里截断（5746 字节的页面只剩 33 字节）。
-static inline size_t EmbeddedBinSize(const char* start, const char* end)
-{
-    return static_cast<size_t>(end - start) - 1;
-}
-
-/* ---- 内嵌 TLS 证书（HTTPS 模式使用） ---- */
-extern const char key_pem_start[]  asm("_binary_key_pem_start");
-extern const char cert_pem_start[] asm("_binary_cert_pem_start");
-
 // ============================================================
 // 构造 / 析构
 // ============================================================
 
 /// @brief 构造 MyWifi：初始化事件组，加载 NVS 中的高级配置。
 MyWifi::MyWifi()
-    : storage_(MyStorage<WifiAuth>("Wifi", DECLARE_META(WifiAuth,
-        FIELD(WifiAuth, ssid),
-        FIELD(WifiAuth, passwd)
-        )))
+    : storage_("Wifi")   // 字段元数据由 reflect_cpp 从 WifiAuth 自动推导
 {
     event_group_ = xEventGroupCreate();
     xEventGroupSetBits(event_group_, SSID_VECTOR_FREE_BIT);
 
-    MyNVS nvs("wifi", NVS_READONLY);
-    if (ESP_OK != nvs.read("max_tx_power", max_tx_power_)) {
-        max_tx_power_ = 0;
-    }
-    if (ESP_OK != nvs.read("remember_bssid", remember_bssid_)) {
-        remember_bssid_ = 0;
-    }
-    if (ESP_OK != nvs.read("default_ssid", default_ssid_)) {
-        default_ssid_.clear();
-    }
+    // 首次启动时 wifi 命名空间还不存在（NVS 的命名空间是首次写入时创建的），
+    // 只读打开必然返回 ESP_ERR_NVS_NOT_FOUND。这里本来就要写这几项配置，
+    // 用 READWRITE 让 NVS 顺手把命名空间建出来；读不到的 key 保持默认值即可。
+    MyNVS nvs("wifi", NVS_READWRITE);
+    nvs.read("max_tx_power", max_tx_power_);
+    nvs.read("remember_bssid", remember_bssid_);
+    nvs.read("default_ssid", default_ssid_);
 }
 
 /// @brief 析构：停止 WiFi 并释放事件组。
@@ -130,6 +98,24 @@ void MyWifi::Start()
 /// @brief 停止定时器、注销事件处理器、关闭 WiFi 协议栈并释放网络接口。
 void MyWifi::Stop()
 {
+    // 先停本地 DNS：它会同步切到 tcpip 线程摘 pcb，
+    // 必须在 WiFi / netif 还活着的时候做。Destroy 连单例一起释放，
+    // 下次进配网模式时 GetInstance() 会自动重建。
+#if CONFIG_MY_WIFI_LOCAL_DNS
+    MyDNS::Destroy();
+#endif
+
+    // 关网页服务：delete 内部会 End()（关监听 + 等连接归池），
+    // 同样必须在 WiFi / netif 还活着的时候做。
+    if (http_server_ != nullptr) {
+        delete http_server_;
+        http_server_ = nullptr;
+    }
+    if (server_ != nullptr) {
+        delete server_;
+        server_ = nullptr;
+    }
+
     if (timer_scan_ != nullptr) {
         esp_timer_stop(timer_scan_);
         esp_timer_delete(timer_scan_);
@@ -197,17 +183,19 @@ bool MyWifi::WaitForConnected(int timeout_ms)
 // ============================================================
 
 /// @brief 保存 WiFi 凭据：SSID 已存在则覆盖，不存在则新增。
-/// @param ssid   网络名称（最长 32 字节）
-/// @param passwd 网络密码（最长 63 字节）
 /// @return 保存成功返回 true
 bool MyWifi::SaveAuth(const std::string& ssid, const std::string& passwd)
 {
     WifiAuth wifi;
     strcpy(wifi.ssid, ssid.c_str());
     strcpy(wifi.passwd, passwd.c_str());
-    return storage_.Upsert([&wifi](const WifiAuth& auth) {
+    auto ok = storage_.Upsert([&wifi](const WifiAuth& auth) {
         return strcmp(auth.ssid, wifi.ssid) == 0;
     }, wifi);
+    #if CONFIG_PRINT_MYWIFI_DEBUG_INFO
+        ESP_LOGW(TAG, "保存WiFi: %s, %s",ssid.c_str(), ok ? "成功": "失败");
+    #endif
+    return ok;
 }
 
 // ============================================================
@@ -233,19 +221,23 @@ void MyWifi::WifiEventHandler(void* arg, esp_event_base_t event_base, int32_t ev
         break;
 
       case WIFI_EVENT_STA_CONNECTED:
-        xEventGroupSetBits(this_->event_group_, WIFI_CONNECTED_BIT);
+        // 这里不能置 WIFI_CONNECTED_BIT：该位表示"已拿到 IP"，
+        // 只能由 IpEventHandler 置位。链路建立（STA_CONNECTED）到
+        // DHCP 完成之间有几毫秒到几秒的空窗，若在此处置位，
+        // WaitForConnected() / ConnectTo(block) 会提前返回成功，
+        // 而 ip_address_ 还是空的（表现为 http:/// ）。
         break;
 
       case WIFI_EVENT_STA_DISCONNECTED:
         this_->HandleDisconnected();
         break;
 
-      #if CONFIG_PRINT_DEBUG_INFO
+      #if CONFIG_PRINT_MYWIFI_DEBUG_INFO
         case WIFI_EVENT_AP_STACONNECTED:
         case WIFI_EVENT_AP_STADISCONNECTED:
         auto* event = reinterpret_cast<wifi_event_ap_staconnected_t*>(event_data);
-            ESP_LOGI(TAG, "Station " MACSTR " %s, AID=%d", 
-                        MAC2STR(event->mac), 
+            ESP_LOGI(TAG, "Station " MACSTR " %s, AID=%d",
+                        MAC2STR(event->mac),
                         (event_id == WIFI_EVENT_AP_STACONNECTED) ? "joined" : "left",
                         event->aid);
             break;
@@ -266,20 +258,35 @@ void MyWifi::HandleScanResult()
         if (config_mode_) esp_timer_start_once(timer_scan_, CONFIG_SCAN_INTERVAL * 1000000);
         return;
     }
+    if (ap_num > CONFIG_MAX_SCAN_RESULTS) ap_num = CONFIG_MAX_SCAN_RESULTS;
 
     xEventGroupWaitBits(event_group_, SSID_VECTOR_FREE_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
+
+    // 堆不够时宁可让这一轮扫描作废，也不能让 vector 扩容的 new 失败：
+    // 本工程编译时没有异常（CONFIG_COMPILER_CXX_EXCEPTIONS=n），
+    // operator new 失败会经 __cxa_throw 直接 abort() —— 整机重启，
+    // 而代价只是"这一轮的 AP 列表没拿到"。30 个 AP 约 3KB，
+    // 在 TLS 握手（每连接约 31KB）叠加时很容易撞上。
+    const size_t need = ap_num > scan_result_.capacity() ? (ap_num - scan_result_.capacity()) * sizeof(wifi_ap_record_t) : 0;
+    if (need) {
+        const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_8BIT);
+        if (largest < need + 1024) {          // 留 1KB 余量给排序/日志
+            ESP_LOGW(TAG, "scan result skipped: need %u B, largest block %u B",
+                     static_cast<unsigned>(need), static_cast<unsigned>(largest));
+            xEventGroupSetBits(event_group_, SSID_VECTOR_FREE_BIT);   // 必须还，否则配网页永久阻塞
+            if (config_mode_) esp_timer_start_once(timer_scan_, CONFIG_SCAN_INTERVAL * 1000000);
+            return;
+        }
+    }
+
     scan_result_.resize(ap_num);
     auto* data_ptr = scan_result_.data();
     esp_wifi_scan_get_ap_records(&ap_num, scan_result_.data());
 
     // 排序规则：默认 SSID 优先，其次按 RSSI 从强到弱
     std::sort(data_ptr, data_ptr + ap_num, [this](const wifi_ap_record_t& a, const wifi_ap_record_t& b) {
-        if (default_ssid_ == (char*)a.ssid) {
-            return true;
-        }
-        if (default_ssid_ == (char*)b.ssid) {
-            return false;
-        }
+        if (default_ssid_ == (char*)a.ssid) return true;
+        if (default_ssid_ == (char*)b.ssid) return false;
         return a.rssi > b.rssi;
     });
 
@@ -297,15 +304,11 @@ void MyWifi::HandleScanResult()
                 if (it != scan_result_.end()) {
                     ESP_LOGI(TAG, "Found AP: %s, BSSID: %02x:%02x:%02x:%02x:%02x:%02x, RSSI: %d, Channel: %d, Authmode: %d",
                             (char*)it->ssid,
-                            it->bssid[0], it->bssid[1], it->bssid[2],
-                            it->bssid[3], it->bssid[4], it->bssid[5],
+                            it->bssid[0], it->bssid[1], it->bssid[2], it->bssid[3], it->bssid[4], it->bssid[5],
                             it->rssi, it->primary, it->authmode);
                     WifiRecord record = {};
-                    record.authmode = it->authmode;
-                    record.channel  = it->primary;
                     strcpy(reinterpret_cast<char*>(record.ssid), auth.ssid);
                     strcpy(reinterpret_cast<char*>(record.passwd), auth.passwd);
-                    memcpy(record.bssid, it->bssid, 6);
                     connect_queue_.push_back(record);
                 }
                 return false;   // 遍历全部已保存凭据
@@ -389,20 +392,39 @@ void MyWifi::IpEventHandler(void* arg, esp_event_base_t event_base, int32_t even
 // 配置模式
 // ============================================================
 
-/// @brief 进入配置模式：启动 SoftAP 与 Web 服务器，并在主循环中常驻。
+///@brief 进入配网：起 SoftAP（192.168.4.1）+ 本地 DNS 劫持 + 配置页，
+///       内部是常驻循环，不会返回。本地 DNS 由 CONFIG_MY_WIFI_LOCAL_DNS 控制
 void MyWifi::EnterConfigMode()
 {
     if (!timer_scan_) {
-        ESP_LOGE(TAG, "WiFi stopped, cannot enter config mode");
+        ESP_LOGE(TAG, "配置模式启动： 失败");
         return;
     }
-    ESP_LOGI(TAG, "Entering config mode");
     config_mode_ = true;
 
     StartAccessPoint();
-    StartWebServer();
 
-    ESP_LOGI(TAG, "Config mode started");
+    // 配网劫持：先把 DNS 起起来，客户端连上 AP 后无论访问什么域名
+    // 都会解析到本机，才能自动弹出 / 打开配置页。
+    // 放在 Web 服务器之前：DNS 起不来只是影响体验，不该拦住配置页。
+#if CONFIG_MY_WIFI_LOCAL_DNS
+    if (!MyDNS::GetInstance().Begin()) {
+        ESP_LOGW(TAG, "本地 DNS 启动失败，用户需要手动打开 http://192.168.4.1/");
+    } else if (ap_if_ != nullptr) {
+        // 应答地址必须等于 AP 网关，否则客户端被解析到一个没有配置页的 IP
+        esp_netif_ip_info_t ap_ip{};
+        if (esp_netif_get_ip_info(ap_if_, &ap_ip) == ESP_OK) {
+            const uint8_t* a = MyDNS::GetInstance().AnswerIp();
+            if (memcmp(a, &ap_ip.ip.addr, 4) != 0) {
+                ESP_LOGW(TAG, "DNS 应答地址 %u.%u.%u.%u 与 AP 网关不一致，"
+                              "检查 CONFIG_LOCAL_DNS_ANSWER_IP",
+                         a[0], a[1], a[2], a[3]);
+            }
+        }
+    }
+#endif
+
+    StartWebServer();
 
     // 常驻主循环（由外部任务决定何时退出）
     while (true) {
@@ -448,40 +470,31 @@ void MyWifi::StartAccessPoint()
     // 创建默认 AP 网络接口并设置静态 IP（192.168.4.1/24）
     if (ap_if_ == nullptr) {
         ap_if_ = esp_netif_create_default_wifi_ap();
-
-        esp_netif_ip_info_t ip_info;
-        IP4_ADDR(&ip_info.ip,      192, 168, 4, 1);
-        IP4_ADDR(&ip_info.gw,      192, 168, 4, 1);
-        IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
-        esp_netif_dhcps_stop(ap_if_);
-        esp_netif_set_ip_info(ap_if_, &ip_info);
-        esp_netif_dhcps_start(ap_if_);
     }
+
+    // 每次都重设一遍：ap_if_ 复用时（再次进配网）也要保证 IP / DHCP 下发项一致
+    esp_netif_ip_info_t ip_info;
+    IP4_ADDR(&ip_info.ip,      192, 168, 4, 1);
+    IP4_ADDR(&ip_info.gw,      192, 168, 4, 1);
+    IP4_ADDR(&ip_info.netmask, 255, 255, 255, 0);
+    esp_netif_dhcps_stop(ap_if_);
+    esp_netif_set_ip_info(ap_if_, &ip_info);
+    ConfigureApDhcp(ip_info);          // 必须在 dhcps_start 之前
+    esp_netif_dhcps_start(ap_if_);
 
     ESP_ERROR_CHECK(esp_wifi_start());
     ESP_LOGI(TAG, "AP started, SSID: %s", ap_ssid_.c_str());
 
     // 加载 NVS 中的高级配置
     MyNVS nvs("wifi", NVS_READWRITE);
-
-    std::string ota_url;
-    if (ESP_OK == nvs.read("ota_url", ota_url)) {
-        ota_url_ = ota_url;
-    }
-
+    nvs.read("ota_url", ota_url_);
+    nvs.read("remember_bssid", remember_bssid_);
+    nvs.read("sleep_mode", sleep_mode_);
     if (ESP_OK == nvs.read("max_tx_power", max_tx_power_)) {
         ESP_LOGI(TAG, "WiFi max tx power from NVS: %d", max_tx_power_);
         ESP_ERROR_CHECK(esp_wifi_set_max_tx_power(max_tx_power_));
     } else {
         esp_wifi_get_max_tx_power(&max_tx_power_);
-    }
-
-    // 注意：以下两项读取成功后赋值与默认值相反，属于既有逻辑，此处仅规范化注释。
-    if (ESP_OK == nvs.read("remember_bssid", remember_bssid_)) {
-        remember_bssid_ = false;        // 默认值
-    }
-    if (ESP_OK == nvs.read("sleep_mode", sleep_mode_)) {
-        sleep_mode_ = true;             // 默认值
     }
 
     // 重启扫描
@@ -492,26 +505,57 @@ void MyWifi::StartAccessPoint()
     ESP_LOGI(TAG, "AP mode ready, scanning started");
 }
 
-// ============================================================
-// HTTP 处理
-// ============================================================
-
-/// @brief 主页处理：返回 gzip 压缩的配置页面。
-void MyWifi::IndexHandle(AsyncWebServerRequest* req)
+/// @brief 配置 AP 侧 DHCP 下发项：DNS = 本机、门户地址（option 114）
+/// @note 必须在 esp_netif_dhcps_start() 之前调用：
+///       esp_netif_dhcps_option(SET) 在 DHCP_STARTED 状态下直接返回
+///       ESP_ERR_ESP_NETIF_DHCP_ALREADY_STARTED。
+void MyWifi::ConfigureApDhcp(const esp_netif_ip_info_t& ip_info)
 {
-    req->send_P(
-        200,
-        "text/html; charset=utf-8",
-        index_html_start,
-        EmbeddedBinSize(index_html_start, index_html_end),
-        "gzip"
-    );
+    if (ap_if_ == nullptr) return;
+
+    char ip_str[16] = {0};
+    esp_ip4addr_ntoa(&ip_info.ip, ip_str, sizeof(ip_str));
+
+    // 1) 打开 DHCP 的 DNS 选项（option 6）。
+    //    lwip 的 dhcps 默认 dhcps_dns = 0，**不下发任何 DNS**，
+    //    客户端于是继续用上一次的 DNS（或走链路本地兜底），
+    //    我们那个 53 端口的 DNS 服务根本不会有人来查 —— 劫持等于没做。
+    uint8_t offer_dns = 1;
+    esp_err_t err = esp_netif_dhcps_option(ap_if_, ESP_NETIF_OP_SET,
+                                           ESP_NETIF_DOMAIN_NAME_SERVER,
+                                           &offer_dns, sizeof(offer_dns));
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "DHCP DNS 选项打开失败: %s", esp_err_to_name(err));
+    }
+
+    // 2) DNS 服务器地址填本机
+    esp_netif_dns_info_t dns = {};
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    dns.ip.u_addr.ip4.addr = ip_info.ip.addr;
+    err = esp_netif_set_dns_info(ap_if_, ESP_NETIF_DNS_MAIN, &dns);
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "DHCP DNS 地址设置失败: %s", esp_err_to_name(err));
+    }
+
+    // 3) 门户地址（option 114，RFC 8910）：Android 11+ / iOS 14+ / Win11
+    //    拿到就直接打开这个页面，不用等 probe 失败再弹。
+    //    注意 lwip 只保存指针、**不拷贝**，所以这里必须是静态生命周期的缓冲。
+    static char portal_uri[32] = {0};
+    snprintf(portal_uri, sizeof(portal_uri), "http://%s/", ip_str);
+    err = esp_netif_dhcps_option(ap_if_, ESP_NETIF_OP_SET,
+                                 ESP_NETIF_CAPTIVEPORTAL_URI,
+                                 portal_uri, strlen(portal_uri));
+    if (err != ESP_OK) {
+        ESP_LOGD(TAG, "DHCP 门户地址下发失败: %s", esp_err_to_name(err));
+    }
+
+    portal_url_ = portal_uri;        // 302 跳转用同一个地址
+    ESP_LOGI(TAG, "AP DHCP: DNS=%s，门户=%s", ip_str, portal_uri);
 }
 
 // ============================================================
 // 连接控制
 // ============================================================
-
 /// @brief 连接到指定 WiFi。
 /// @param ssid   目标 SSID（空或超长会被拒绝）
 /// @param passwd 目标密码（最长 63 字节）
@@ -570,303 +614,10 @@ bool MyWifi::ConnectTo(const std::string& ssid, const std::string& passwd, bool 
 }
 
 // ============================================================
-// Web 服务器
-// ============================================================
-
-/// @brief 启动配置 Web 服务器（HTTPS 可选），注册所有路由。
-void MyWifi::StartWebServer()
-{
-    #ifdef CONFIG_ENABLE_HTTPS
-        server_ = new AsyncWebServer(443);
-        if (!server_->enableTls(cert_pem_start, key_pem_start)) {
-            ESP_LOGE(TAG, "HTTPS start failed");
-            return;
-        }
-    #else
-        server_ = new AsyncWebServer(80);
-    #endif
-
-    server_->on("/", IndexHandle);
-    server_->on("/index.html", IndexHandle);
-
-    server_->on("/done.html", [this](AsyncWebServerRequest* req) {
-        req->send_P(
-            200,
-            "text/html; charset=utf-8",
-            done_html_start,
-            EmbeddedBinSize(done_html_start, done_html_end),
-            "gzip"
-        );
-    });
-
-    /// 已保存 SSID 列表（默认 SSID 排在最前）
-    server_->on("/saved/list", [this](AsyncWebServerRequest* req) {
-        std::string json;
-        json.reserve(512);
-        json += R"([)";
-        if (!default_ssid_.empty()) {
-            json += R"(")";
-            json += default_ssid_;
-            json += R"(",)";
-        }
-        storage_.ForeachReadOnly([this, &json](const WifiAuth& wifi) {
-            if (default_ssid_ != wifi.ssid) {
-                json += R"(")";
-                json += std::string(wifi.ssid);
-                json += R"(",)";
-            }
-            return false;
-        });
-        if (json.back() == ',') {
-            json.pop_back();
-        }
-        json += R"(])";
-        req->send(200, "application/json", json);
-    });
-
-    /// 设置默认 SSID
-    server_->on("/saved/set_default", [this](AsyncWebServerRequest* req) {
-        default_ssid_ = req->arg("ssid");
-        MyNVS nvs("wifi", NVS_READWRITE);
-        auto err = nvs.write("default_ssid", default_ssid_);
-        if (err == ESP_OK) {
-            req->send(200, "application/json", R"({"success":true})");
-        } else {
-            req->send(500, "application/json", R"({"success":false})");
-        }
-    });
-
-    /// 删除指定 SSID
-    server_->on("/saved/delete", [this](AsyncWebServerRequest* req) {
-        std::string ssid = req->arg("ssid");
-        if (ssid == default_ssid_) {
-            default_ssid_.clear();
-        }
-        bool del = storage_.Del([&ssid](const WifiAuth& wifi) {
-            return strcmp(wifi.ssid, ssid.c_str()) == 0;
-        });
-        if (del) {
-            req->send(200, "application/json", R"({"success":true})");
-        } else {
-            req->send(200, "application/json", R"({"success":false, "error":"SSID not found"})");
-        }
-    });
-
-    /// 扫描结果（临时交换 scan_result_，避免与扫描事件竞争）
-    server_->on("/scan", [this](AsyncWebServerRequest* req) {
-        std::string json;
-        json.reserve(2048);
-
-        json += R"([)";
-        xEventGroupWaitBits(event_group_, SSID_VECTOR_FREE_BIT, pdTRUE, pdFALSE, portMAX_DELAY);
-        auto result = std::move(scan_result_);
-        xEventGroupSetBits(event_group_, SSID_VECTOR_FREE_BIT);
-
-        auto scan_size = result.size();
-        for (size_t i = 0; i < scan_size; i++) {
-            json += R"({"ssid":")";
-            json += (char*)result[i].ssid;
-            json += R"(","rssi":)";
-            json += std::to_string(result[i].rssi);
-            json += R"(,"authmode":)";
-            json += std::to_string(result[i].authmode);
-            json += R"(},)";
-        }
-        if (json.back() == ',') {
-            json.pop_back();
-        }
-        json += R"(])";
-        req->send(200, "application/json", json.c_str());
-    });
-
-    /// 提交 WiFi 连接请求
-    server_->on("/submit", HTTP_POST,
-        [](AsyncWebServerRequest* req) {},
-        nullptr,
-        [this](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
-            if (total > 1024) {
-                req->send(400, "text/plain", "Payload too large");
-                return;
-            }
-
-            // 小数据块直接就地解析，大数据块缓存到 json_
-            const char* json_ptr = nullptr;
-            if (len == total) {
-                json_ptr = (const char*)data;
-            } else {
-                if (index == 0) {
-                    json_.clear();
-                }
-                json_.append((char*)data, len);
-                if (index + len == total) {
-                    json_ptr = json_.c_str();
-                }
-            }
-
-            if (!json_ptr) {
-                return;
-            }
-
-            auto* json = cJSON_Parse(json_ptr);
-            if (!json) {
-                req->send(400, "Invalid JSON.");
-                return;
-            }
-
-            auto* ssid   = cJSON_GetObjectItemCaseSensitive(json, "ssid");
-            auto* passwd = cJSON_GetObjectItemCaseSensitive(json, "password");
-            if (!cJSON_IsString(ssid) || (ssid->valuestring == NULL) || (strlen(ssid->valuestring) >= 33)) {
-                req->send(200, "application/json", R"({"success":false,"error":"无效的 SSID"})");
-                cJSON_Delete(json);
-                return;
-            }
-
-            std::string ssid_str   = ssid->valuestring;
-            std::string passwd_str;
-            if (cJSON_IsString(passwd) && (passwd->valuestring != NULL) && (strlen(passwd->valuestring) < 65)) {
-                passwd_str = passwd->valuestring;
-            }
-
-            if (ConnectTo(ssid_str, passwd_str)) {
-                SaveAuth(ssid_str, passwd_str);
-                req->send(200, "application/json", R"({"success":true})");
-            } else {
-                req->send(200, "application/json", R"({"success":false,"error":"无法连接到 WiFi"})");
-            }
-            cJSON_Delete(json);
-        }
-    );
-
-    /// 重启设备（异步延迟 500ms）
-    server_->on("/reboot", [this](AsyncWebServerRequest* req) {
-        req->send(200, "application/json", R"({"success":true})");
-        ESP_LOGI(TAG, "Rebooting...");
-        xTaskCreate([](void* ctx) {
-            vTaskDelay(pdMS_TO_TICKS(500));
-            esp_restart();
-        }, "reboot_task", 4096, nullptr, 5, NULL);
-    });
-
-    /// 读取高级配置
-    server_->on("/advanced/config", [this](AsyncWebServerRequest* req) {
-        std::string json;
-        json.reserve(512);
-        json += R"({"ota_url":")";
-        json += ota_url_;
-        json += R"(","max_tx_power":)";
-        json += std::to_string(max_tx_power_);
-        json += R"(,"remember_bssid":)";
-        json += std::to_string(remember_bssid_);
-        json += R"(,"sleep_mode":)";
-        json += std::to_string(sleep_mode_);
-        json += R"(})";
-        req->send(200, "application/json", json);
-    });
-
-    /// 提交高级配置
-    server_->on("/advanced/submit", HTTP_POST,
-        [](AsyncWebServerRequest* req) {},
-        nullptr,
-        [this](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
-            if (total > 1024) {
-                req->send(400, "text/plain", "Payload too large");
-                return;
-            }
-
-            const char* json_ptr = nullptr;
-            if (len == total) {
-                json_ptr = (const char*)data;
-            } else {
-                if (index == 0) {
-                    json_.clear();
-                }
-                json_.append((char*)data, len);
-                if (index + len == total) {
-                    json_ptr = json_.c_str();
-                }
-            }
-            #if CONFIG_PRINT_DEBUG_INFO
-                ESP_LOGW(TAG, "Receive: %s", json_ptr);
-            #endif
-
-            if (!json_ptr) {
-                return;
-            }
-
-            auto* json = cJSON_Parse(json_ptr);
-            if (!json) {
-                req->send(400, "Invalid JSON.");
-                return;
-            }
-
-            MyNVS nvs("wifi", NVS_READWRITE);
-            esp_err_t err = ESP_OK;
-
-            auto* ota_url = cJSON_GetObjectItem(json, "ota_url");
-            if (cJSON_IsString(ota_url) && ota_url->valuestring) {
-                ota_url_ = ota_url->valuestring;
-                err = nvs.write("ota_url", ota_url_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save OTA URL: %d", err);
-                }
-            }
-
-            auto* max_tx_power = cJSON_GetObjectItem(json, "max_tx_power");
-            if (cJSON_IsNumber(max_tx_power)) {
-                max_tx_power_ = max_tx_power->valueint;
-                err = esp_wifi_set_max_tx_power(max_tx_power_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to set WiFi power: %d", err);
-                    req->send(500, "text/plain", "Failed to set WiFi power");
-                }
-                err = nvs.write("max_tx_power", max_tx_power_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save WiFi power: %d", err);
-                }
-            }
-
-            auto* remember_bssid = cJSON_GetObjectItem(json, "remember_bssid");
-            if (cJSON_IsBool(remember_bssid)) {
-                remember_bssid_ = cJSON_IsTrue(remember_bssid);
-                err = nvs.write("remember_bssid", remember_bssid_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save remember_bssid: %d", err);
-                }
-            }
-
-            auto* sleep_mode = cJSON_GetObjectItem(json, "sleep_mode");
-            if (cJSON_IsBool(sleep_mode)) {
-                sleep_mode_ = cJSON_IsTrue(sleep_mode);
-                err = nvs.write("sleep_mode", sleep_mode_);
-                if (err != ESP_OK) {
-                    ESP_LOGE(TAG, "Failed to save sleep_mode: %d", err);
-                }
-            }
-
-            req->send(200, "application/json", R"({"success":true})");
-            cJSON_Delete(json);
-        }
-    );
-
-    /// 未匹配路由统一返回 404 页面
-    server_->onNotFound([](AsyncWebServerRequest* req) {
-        req->send_P(
-            404,
-            "text/html; charset=utf-8",
-            page404_gz,
-            page404_gz_len(),
-            "gzip"
-        );
-    });
-
-    server_->begin();
-}
-
-// ============================================================
 // AP SSID
 // ============================================================
 
-/// @brief 根据前缀 + MAC 后两字节生成 AP SSID（如 wifi-A1B2）。
+/// @brief 根据前缀 + MAC 后两字节生成 AP SSID
 /// @param prefix SSID 前缀
 void MyWifi::SetApSsid(const std::string&& prefix)
 {

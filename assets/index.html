@@ -53,6 +53,28 @@
         #ap_list a:hover {
             text-decoration: underline;
         }
+        /* AP 扫描栏：提示文字 + 重新扫描按钮 */
+        .ap-scan-bar {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+            margin-top: 20px;
+        }
+        .rescan-btn {
+            padding: 4px 10px;
+            border: 1px solid #ccc;
+            border-radius: 3px;
+            background-color: #f8f8f8;
+            cursor: pointer;
+            white-space: nowrap;
+        }
+        .rescan-btn:hover:not(:disabled) {
+            background-color: #e8e8e8;
+        }
+        .rescan-btn:disabled {
+            opacity: 0.5;
+            cursor: not-allowed;
+        }
 
         .language-switch {
             position: absolute;
@@ -192,6 +214,10 @@
                 <p style="text-align: center;">
                     <input type="submit" value="连接" id="button" data-lang-value="connect">
                 </p>
+                <p class="ap-scan-bar">
+                    <span data-lang="select_wifi">从下面列表选择 2.4G Wi-Fi:</span>
+                    <button type="button" class="rescan-btn" id="rescan_btn" data-lang="rescan" onclick="rescanAPList()">重新扫描</button>
+                </p>
                 <p id="ap_list">
                 </p>
             </div>
@@ -259,6 +285,7 @@
                 new_wifi: '新的 Wi-Fi',
                 password: '密码:',
                 connect: '连接',
+                rescan: '重新扫描',
                 select_wifi: '从下面列表选择 2.4G Wi-Fi:',
                 wifi_tab: 'Wi-Fi 配置',
                 advanced_tab: '高级选项',
@@ -274,6 +301,7 @@
                 new_wifi: '新的 Wi-Fi',
                 password: '密碼:',
                 connect: '連接',
+                rescan: '重新掃描',
                 select_wifi: '從下方列表選擇 2.4G Wi-Fi:',
                 wifi_tab: 'Wi-Fi 設定',
                 advanced_tab: '進階選項',
@@ -289,6 +317,7 @@
                 new_wifi: 'New Wi-Fi',
                 password: 'Password:',
                 connect: 'Connect',
+                rescan: 'Rescan',
                 select_wifi: 'Select an 2.4G Wi-Fi from the list below:',
                 wifi_tab: 'Wi-Fi Config',
                 advanced_tab: 'Advanced',
@@ -304,6 +333,7 @@
                 new_wifi: '新しいWi-Fi',
                 password: 'パスワード:',
                 connect: '接続',
+                rescan: '再スキャン',
                 select_wifi: '以下のリストから2.4G Wi-Fiを選択してください:',
                 wifi_tab: 'Wi-Fi設定',
                 advanced_tab: '詳細設定',
@@ -361,12 +391,13 @@
                 actionSpan.className = 'action-buttons';
                 
                 // 设置默认按钮（非第一个项目）
+                setDefaultBtn.textContent = '★';
                 if (index > 0) {
                     const setDefaultBtn = document.createElement('button');
                     setDefaultBtn.type = 'button';
                     setDefaultBtn.className = 'set-default-btn';
                     setDefaultBtn.setAttribute('data-ssid', ssid);
-                    setDefaultBtn.textContent = '⬆️';
+                    setDefaultBtn.textContent = '☆';
                     setDefaultBtn.title = '设为默认';
                     actionSpan.appendChild(setDefaultBtn);
                 }
@@ -457,43 +488,89 @@
                 });
         }
 
-        // Load AP list from /scan
-        function loadAPList() {
-            if (button.disabled) {
-                return;
-            }
+        // AP 列表：空数组表示还没扫描完，15 秒后再取一次；拿到内容就停止轮询。
+        const SCAN_RETRY_MS = 15000;
+        let scanTimer = null;
+        let rescanTimer = null;
 
-            fetch('/scan')
+        function renderAPList(data) {
+            const apList = document.getElementById('ap_list');
+            apList.innerHTML = '';
+            data.forEach(ap => {
+                // Create a link for each AP
+                const link = document.createElement('a');
+                link.href = '#';
+                link.textContent = ap.ssid + ' (' + ap.rssi + ' dBm)';
+                if (ap.authmode === 0) {
+                    link.textContent += ' 🌐';
+                } else {
+                    link.textContent += ' 🔒';
+                }
+                link.addEventListener('click', () => {
+                    ssid.value = ap.ssid;
+                });
+                apList.appendChild(link);
+            });
+        }
+
+        // 请求一次 /scan；返回是否拿到了非空列表
+        function fetchAPList() {
+            return fetch('/scan')
                 .then(response => response.json())
                 .then(data => {
-                    // 如果返回的是空数组，不更新页面，但仍继续轮询
-                    if (Array.isArray(data) && data.length === 0) {
-                        setTimeout(loadAPList, 5000);
-                        return;
+                    if (Array.isArray(data) && data.length > 0) {
+                        renderAPList(data);
+                        return true;
                     }
-                    const lang = document.getElementById('language').value;
-                    const apList = document.getElementById('ap_list');
-                    apList.innerHTML = '<p>' + translations[lang].select_wifi + '</p>';
-                    data.forEach(ap => {
-                        // Create a link for each AP
-                        const link = document.createElement('a');
-                        link.href = '#';
-                        link.textContent = ap.ssid + ' (' + ap.rssi + ' dBm)';
-                        if (ap.authmode === 0) {
-                            link.textContent += ' 🌐';
-                        } else {
-                            link.textContent += ' 🔒';
-                        }
-                        link.addEventListener('click', () => {
-                            ssid.value = ap.ssid;
-                        });
-                        apList.appendChild(link);
-                    });
-                    setTimeout(loadAPList, 5000);
+                    return false;
                 })
                 .catch(error => {
                     console.error('Error:', error);
+                    return false;
                 });
+        }
+
+        // 页面打开时调用：空数组则每 15 秒重试，拿到内容即停止
+        function loadAPList() {
+            if (scanTimer) {
+                clearTimeout(scanTimer);
+                scanTimer = null;
+            }
+            fetchAPList().then(got => {
+                if (!got) {
+                    scanTimer = setTimeout(loadAPList, SCAN_RETRY_MS);
+                }
+            });
+        }
+
+        // 手动重新扫描：立即请求 1 次，按钮冷却 15 秒后才能再点
+        function rescanAPList() {
+            const btn = document.getElementById('rescan_btn');
+            if (btn.disabled) {
+                return;
+            }
+            btn.disabled = true;
+
+            // 取消正在等待的自动轮询，避免同一时刻重复请求
+            if (scanTimer) {
+                clearTimeout(scanTimer);
+                scanTimer = null;
+            }
+            if (rescanTimer) {
+                clearTimeout(rescanTimer);
+                rescanTimer = null;
+            }
+
+            fetchAPList().then(got => {
+                if (!got) {
+                    // 手动扫描仍为空，恢复 15 秒自动轮询
+                    scanTimer = setTimeout(loadAPList, SCAN_RETRY_MS);
+                }
+            });
+
+            rescanTimer = setTimeout(() => {
+                btn.disabled = false;
+            }, SCAN_RETRY_MS);
         }
 
         // 显示提示框
@@ -524,11 +601,6 @@
                 const key = element.getAttribute('data-lang-value');
                 element.value = translations[lang][key];
             });
-            
-            const apList = document.getElementById('ap_list');
-            if (apList.firstChild) {
-                apList.firstChild.textContent = translations[lang].select_wifi;
-            }
             
             localStorage.setItem('preferred_language', lang);
         }

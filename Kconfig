@@ -13,15 +13,37 @@ menu "MyWiFi 组件配置"
         help
             "WiFi 自动搜索时扫描时间间隔"
 
+    config MAX_SCAN_RESULTS
+        int "WiFi扫描结果最大数量"
+        default 10
+        range 3 20
+        help
+            "最多保存多少条WiFi扫描记录"
+
     config ENABLE_HTTPS
-        bool "是否启用HTTPS服务器"
+        bool "额外启用 HTTPS（443）"
         default n
         help 
-            "部分操作系统的网络管理器使用HTTPS进行主页认证"
+            部分操作系统的网络管理器使用HTTPS进行主页认证。
 
-    config PRINT_DEBUG_INFO
-        bool "是否打印高度信息"
+            打开后只是在 80 明文之外**再加**一个 443 TLS 监听；
+            80 一定存在，因为 Captive Portal 探测只能走明文 HTTP，
+            而系统登录页浏览器不信任自签证书。
+
+    config PRINT_MYWIFI_DEBUG_INFO
+        bool "打印调试信息"
         default n
         help
             "打印调试信息以助于进行调试"
+
+    config MY_WIFI_LOCAL_DNS
+        bool "配网时启动本地 DNS 劫持（my-dns）"
+        default y
+        help
+            进入配网模式（SoftAP）时，自动启动 53/udp 的本地 DNS：
+            任何域名的 A 查询都应答为 LOCAL_DNS_ANSWER_IP（默认 192.168.4.1），
+            这样手机连上 AP 后无论打开什么网址都会落到配置页，
+            也能触发系统的 Captive Portal 探测。
+
+            需要 my-dns 组件存在；关掉本项后 my-wifi 不再依赖它。
 endmenu
