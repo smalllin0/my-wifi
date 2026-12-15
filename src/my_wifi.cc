@@ -15,9 +15,9 @@
 #define TAG "MyWifi"
 
 /* ---- 事件组位定义 ---- */
-#define WIFI_CONNECTED_BIT      BIT0    ///< 已获取 IP，连接成功
-#define WIFI_FAIL_BIT           BIT1    ///< 配置模式下连接失败
-#define SSID_VECTOR_FREE_BIT    BIT2    ///< scan_result_ 向量空闲，可写入/读取
+#define WIFI_CONNECTED_BIT      BIT0    // 已获取 IP，连接成功
+#define WIFI_FAIL_BIT           BIT1    // 配置模式下连接失败
+#define SSID_VECTOR_FREE_BIT    BIT2    // scan_result_ 向量空闲，可写入/读取
 
 // ============================================================
 // 构造 / 析构
@@ -30,9 +30,6 @@ MyWifi::MyWifi()
     event_group_ = xEventGroupCreate();
     xEventGroupSetBits(event_group_, SSID_VECTOR_FREE_BIT);
 
-    // 首次启动时 wifi 命名空间还不存在（NVS 的命名空间是首次写入时创建的），
-    // 只读打开必然返回 ESP_ERR_NVS_NOT_FOUND。这里本来就要写这几项配置，
-    // 用 READWRITE 让 NVS 顺手把命名空间建出来；读不到的 key 保持默认值即可。
     MyNVS nvs("wifi", NVS_READWRITE);
     nvs.read("max_tx_power", max_tx_power_);
     nvs.read("remember_bssid", remember_bssid_);
@@ -55,6 +52,11 @@ void MyWifi::Start()
 {
     // 初始化 TCP/IP 协议栈
     ESP_ERROR_CHECK(esp_netif_init());
+
+    esp_err_t loop_err = esp_event_loop_create_default();
+    if (loop_err != ESP_OK && loop_err != ESP_ERR_INVALID_STATE) {
+        ESP_ERROR_CHECK(loop_err);
+    }
 
     // 注册 WiFi / IP 事件处理器
     ESP_ERROR_CHECK(esp_event_handler_instance_register(WIFI_EVENT,
